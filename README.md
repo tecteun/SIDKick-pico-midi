@@ -365,6 +365,20 @@ The following tables provide an overview which firmware is the right one for you
 
 The firmware has been built using the Raspberry Pi Pico SDK.
 
+### USB-MIDI mode (experimental, build option)
+
+Configure with `cmake -DSKPICO_MIDI=ON` to build a variant in which the C64 bus handling is replaced by a USB-MIDI device. The pico (connected via USB) shows up as "SIDKick pico MIDI" and plays the SID emulation (and its audio output) directly from MIDI messages; the C64 is not needed. This requires TinyUSB (the pico-sdk submodule `lib/tinyusb`). The USB VID/PID in `usb_descriptors.c` are TinyUSB test IDs.
+
+The I2S DAC pins default to GP16 (BCK), GP17 (LRCK) and GP18 (DIN) in this variant; change them with `-DSKPICO_I2S_BCK_PIN=<n>` (LRCK is always the next GPIO) and `-DSKPICO_I2S_DIN_PIN=<n>`. The standard (bus) variant keeps GP26/27/28, as GP16-18 are C64 address lines there.
+
+The DAC control pins are driven by the firmware: GP10 (FMT, low = I2S), GP11 (XSMT, set high ~250 ms after start to unmute), GP12 (DEMP, low = off) and GP13 (FLT, low = normal filter). Use `-DSKPICO_DAC_FMT_PIN`/`_XSMT_PIN`/`_DEMP_PIN`/`_FLT_PIN=<n>` to change them, or `-1` if a pin is not connected. PRG slots are always disabled in this variant (`SKPICO_PRG_SLOTS` is forced to 0).
+
+- MIDI channels 1-3: monophonic, one SID voice each. Channel 4: polyphonic over the three voices. Channels 5-7: the same voices as channels 1-3, but the held notes are played as a C64-style arpeggio. Pitch bend is +/-2 semitones, note velocity is ignored.
+- Per voice (on channel 4: all voices): CC70 waveform (triangle/saw/pulse/noise by value range), CC85-88 triangle/saw/pulse/noise on/off (for combined waveforms), CC76 pulse width, CC77 ring-mod, CC78 sync, CC73/75/79/72 attack/decay/sustain/release, CC80 route through filter.
+- Arpeggio (the classic chord arp: the held notes of a voice are cycled through, one step per video frame, the gate stays open): CC89 switches it on/off for the voice of the channel (alternative to channels 5-7), CC90 speed (1 + value/16 frames per step), CC91 pattern (up, down, up-down, as played), CC92 range (0-3 extra octaves). Speed, pattern and range are global.
+- Global: CC74 filter cutoff, CC71 resonance, CC81 filter mode (value/16: bit 0 low-, bit 1 band-, bit 2 high-pass), CC7 volume, CC120/123 all notes off.
+- Raw register access via SysEx: `F0 7D { reg, value>>4, value&15 }... F7` (each triple writes one SID register). Registers written this way are not tracked by the note/CC logic, which may overwrite them.
+
 <br />
  
 ## Disclaimer

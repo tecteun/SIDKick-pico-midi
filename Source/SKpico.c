@@ -55,6 +55,11 @@
 #include "hardware/resets.h"
 #include "hardware/watchdog.h"
 
+// newer pico-sdk versions renamed iobank0_hw to io_bank0_hw
+#ifndef iobank0_hw
+#define iobank0_hw io_bank0_hw
+#endif
+
 #include "reSIDWrapper.h"
 #include "prgslots.h"
 
@@ -149,8 +154,13 @@ extern void readRegs( uint8_t *p1, uint8_t *p2 );
 #define bPOTX		( 1 << POTX )
 #define bPOTY		( 1 << POTY )
 
+// I2S DAC pins: BCK on AUDIO_I2S_CLOCK_PIN_BASE, LRCK on the following pin, DIN on AUDIO_I2S_DATA_PIN (set by cmake)
+#ifndef AUDIO_I2S_CLOCK_PIN_BASE
 #define AUDIO_I2S_CLOCK_PIN_BASE 	26
+#endif
+#ifndef AUDIO_I2S_DATA_PIN
 #define AUDIO_I2S_DATA_PIN			28
+#endif
 
 #define DAC_BITS	( ( 3 << AUDIO_I2S_CLOCK_PIN_BASE ) | ( 1 << AUDIO_I2S_DATA_PIN ) )
 #define bPWN_POT	( ( 1 << AUDIO_PIN ) | bPOTX | bPOTY | DAC_BITS )
@@ -158,7 +168,7 @@ extern void readRegs( uint8_t *p1, uint8_t *p2 );
 // enable output via PWM
 //#define OUTPUT_VIA_PWM
 
-// enable output via PCM5102-DAC
+// enable output via PCM5102-DAC (defined by CMake, see SKPICO_OUTPUT)
 //#define USE_DAC
 
 // will be available later
@@ -322,6 +332,11 @@ uint16_t ringBuf[ RING_SIZE ];
 uint32_t ringTime[ RING_SIZE ];
 uint8_t  ringWrite = 0;
 uint8_t  ringRead  = 0;
+
+#ifdef SKPICO_MIDI
+// set when the emulation core entered its main loop (MIDI variant)
+volatile uint8_t emulationRunning = 0;
+#endif
 
 void resetEverything() 
 {
@@ -520,6 +535,9 @@ void runEmulation()
 	int32_t paddleYSmooth = 128 << 8;
 	int32_t paddleXRange, paddleYRange, newX, newY, oldX, oldY;
 
+	#ifdef SKPICO_MIDI
+	emulationRunning = 1;
+	#endif
 	while ( 1 )
 	{
 
@@ -1948,6 +1966,7 @@ handleSIDCommunication:
 							}
 						}
 					} else
+					if ( transferPRGSlot < SKPICO_PRG_SLOTS )
 					{
 						int sz = transferPayload - prgCode - 18;	// -18 because menu entry is 18 byte (string null-terminated)
 
@@ -2055,12 +2074,153 @@ void writeConfiguration()
 
 
 
+#ifdef SKPICO_MIDI
+//
+// USB-MIDI mode: replacement for handleBus(), see midi.c.
+// Instead of sniffing the C64 bus, the SID registers are written based on incoming USB-MIDI messages,
+// and the cycle counter and sample clock which the emulation relies on are derived from the system timer.
+//
+
+extern void midiInit( void );
+extern void midiTask( uint32_t timeUs );
+extern void midiStart( void );
+
+// called by midi.c, same format as the bus handler uses: bit 15 selects SID2 (or FM), bits 8-12 the register
+void midiSIDWrite( uint8_t reg, uint8_t value )
+{
+	volatile uint8_t *pRead = &ringRead, *pWrite = &ringWrite;
+
+	// wait for the emulation to make room
+	while ( (uint8_t)( *pWrite + 1 ) == *pRead ) ;
+
+	uint8_t w = *pWrite;
+	ringTime[ w ] = (uint32_t)c64CycleCounter;
+	ringBuf[ w ] = ( ( reg & 0x1f ) << 8 ) | value;
+	__compiler_memory_barrier();
+	*pWrite = w + 1;
+}
+
+// PCM5102-style DAC control pins (-1: not connected). The defaults come from cmake (SKPICO_DAC_*_PIN).
+#ifndef SKPICO_DAC_FMT_PIN
+#define SKPICO_DAC_FMT_PIN	-1
+#endif
+#ifndef SKPICO_DAC_XSMT_PIN
+#define SKPICO_DAC_XSMT_PIN	-1
+#endif
+#ifndef SKPICO_DAC_DEMP_PIN
+#define SKPICO_DAC_DEMP_PIN	-1
+#endif
+#ifndef SKPICO_DAC_FLT_PIN
+#define SKPICO_DAC_FLT_PIN	-1
+#endif
+
+static void dacControlPin( int pin, int level )
+{
+	if ( pin < 0 )
+		return;
+
+	gpio_init( pin );
+	gpio_put( pin, level );
+	gpio_set_dir( pin, GPIO_OUT );
+}
+
+// FMT low: I2S, DEMP low: no de-emphasis, FLT low: normal latency filter, XSMT is released later (soft mute until the clocks run)
+static void initDACControlPins()
+{
+	dacControlPin( SKPICO_DAC_FMT_PIN, 0 );
+	dacControlPin( SKPICO_DAC_DEMP_PIN, 0 );
+	dacControlPin( SKPICO_DAC_FLT_PIN, 0 );
+	dacControlPin( SKPICO_DAC_XSMT_PIN, 0 );
+}
+
+void handleMIDI()
+{
+	// no irq_set_mask_enabled( 0xffffffff, 0 ) here: this core has to service the USB interrupt
+
+	// disconnect the data bus transceiver, there is no C64 to talk to
+	sio_hw->gpio_set = bOE;
+
+	#ifdef USE_DAC
+	initDACControlPins();
+	const uint32_t unmuteAtUs = time_us_32() + 250000;
+	uint8_t dacUnmuted = 0;
+	#endif
+
+	midiInit();
+
+	uint32_t clk = 0;
+	uint64_t cyclesPerUs = 0;	// Q32
+	uint64_t cycleFrac = 0;
+	uint64_t curSample = 0;
+	uint32_t lastUs = time_us_32();
+	uint8_t  midiStarted = 0;
+
+	while ( true )
+	{
+		if ( clk != C64_CLOCK )
+		{
+			clk = C64_CLOCK;
+			cyclesPerUs = ( (uint64_t)clk << 32 ) / 1000000;
+		}
+
+		uint32_t nowUs = time_us_32();
+		cycleFrac += (uint64_t)( nowUs - lastUs ) * cyclesPerUs;
+		lastUs = nowUs;
+
+		uint32_t cycles = (uint32_t)( cycleFrac >> 32 );
+		cycleFrac &= 0xffffffff;
+
+		c64CycleCounter += cycles;
+		curSample += (uint64_t)cycles * AUDIO_RATE;
+		if ( curSample > clk )
+		{
+			curSample -= clk;
+			if ( curSample > clk )
+				curSample = 0;
+			newSample = 0xfffe;
+		}
+
+		if ( newSample < 0xfffe )
+		{
+			#ifdef OUTPUT_VIA_PWM
+			pwm_set_gpio_level( AUDIO_PIN, newSample );
+			#endif
+
+			newSample = 0xffff;
+		}
+
+		#ifdef USE_DAC
+		if ( !dacUnmuted && (int32_t)( nowUs - unmuteAtUs ) >= 0 )
+		{
+			dacUnmuted = 1;
+			if ( SKPICO_DAC_XSMT_PIN >= 0 )
+				gpio_put( SKPICO_DAC_XSMT_PIN, 1 );
+		}
+		#endif
+
+		if ( !midiStarted && emulationRunning )
+		{
+			midiStarted = 1;
+			midiStart();
+		}
+
+		midiTask( nowUs );
+	}
+}
+
+#define BUS_HANDLER handleMIDI
+#else
+#define BUS_HANDLER handleBus
+#endif
+
 int main()
 {
 	vreg_set_voltage( VREG_VOLTAGE_1_30 );
 	readConfiguration();
 	initGPIOs();
-	initPotGPIOs();
+	#ifndef SKPICO_MIDI
+	initPotGPIOs();	// GP10/GP11 are used as DAC control pins in the MIDI variant
+	#endif
 
 	SET_CLOCK_FAST
 
@@ -2068,10 +2228,10 @@ int main()
 	// start bus handling and emulation
 	multicore_launch_core1( runEmulation );
 	bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC0_BITS;
-	handleBus();
+	BUS_HANDLER();
 #else
 	// start bus handling and emulation
-	multicore_launch_core1( handleBus );
+	multicore_launch_core1( BUS_HANDLER );
 	bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC1_BITS;
 	runEmulation();
 #endif

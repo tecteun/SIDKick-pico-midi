@@ -27,8 +27,16 @@
 #ifndef PRG_SLOTS_h_
 #define PRG_SLOTS_h_
 
+// number of 64k PRG slots stored in flash (max. 16), set by cmake (SKPICO_PRG_SLOTS)
+#ifndef SKPICO_PRG_SLOTS
+#define SKPICO_PRG_SLOTS 4
+#endif
+#define PRG_REPOSITORY_SIZE ( SKPICO_PRG_SLOTS > 0 ? SKPICO_PRG_SLOTS * 65536 : 4096 )
+
+#ifndef PRGSLOTS_DEFINITIONS
 extern uint8_t prgDirectory[ 16 * 24 + 1 ];
 extern const uint8_t prgDirectory_Flash[ 16 * 24 + 1 ];
-extern const uint8_t prgRepository[ 1024 * 1024 ];
+extern const uint8_t prgRepository[ PRG_REPOSITORY_SIZE ];
+#endif
 
 #endif

@@ -235,6 +235,7 @@ const float filterMeasurements6581[][ 7 ] = {
     { 1.45e6f, 1.75e8f, 1.0055f, 1e4f*0+1.06e4f, 235, 26480+0*27760, 6 },
 };
 
+#if 0	// unused: not declared in filter.h and relies on f0_6581_DAC, whose definition is disabled above
 float Filter::evalType3( float br, float o, float s, float mfr, int x )
 {
     const float cap = 470e-12;
@@ -244,6 +245,7 @@ float Filter::evalType3( float br, float o, float s, float mfr, int x )
     float resistance = ( br * dynamic ) / ( br + dynamic );
     return 1.0f / ( sc * resistance );
 }
+#endif
 
 //#include "../filterLUTs.h"
 
