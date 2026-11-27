@@ -2095,7 +2095,7 @@ void midiSIDWrite( uint8_t reg, uint8_t value )
 
 	uint8_t w = *pWrite;
 	ringTime[ w ] = (uint32_t)c64CycleCounter;
-	ringBuf[ w ] = ( ( reg & 0x1f ) << 8 ) | value;
+	ringBuf[ w ] = ( ( reg & 0x1f ) << 8 ) | value | ( ( reg & 0x20 ) ? ( 1 << 15 ) : 0 );
 	__compiler_memory_barrier();
 	*pWrite = w + 1;
 }
@@ -2217,6 +2217,9 @@ int main()
 {
 	vreg_set_voltage( VREG_VOLTAGE_1_30 );
 	readConfiguration();
+	#ifdef SKPICO_MIDI
+	config[ 8 /*CFG_SID2_TYPE*/ ] = 1;	// SID 2 (8580) is needed for stereo and for the six voice mode; "none" would silence it
+	#endif
 	initGPIOs();
 	#ifndef SKPICO_MIDI
 	initPotGPIOs();	// GP10/GP11 are used as DAC control pins in the MIDI variant

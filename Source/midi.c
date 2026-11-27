@@ -8,41 +8,71 @@
   MIDI implementation
   -------------------
   Channel 1-3  : monophonic, one SID voice each (last-note priority)
-  Channel 4    : polyphonic over all three SID voices (oldest voice is stolen)
+  Channel 4    : the "instrument": polyphonic over the SID voices, depending on the sound mode (see below)
   Channel 5-7  : like channel 1-3 (same voices), but the held notes are played as a C64-style arpeggio
   Note on/off  : note number -> frequency, gate (velocity is ignored, SID voices have no level)
   Pitch bend   : +/- 2 semitones
+  Program change: loads a preset (channel 4: complete instrument, other channels: the voice), see "Presets"
   Control change (voice CCs apply to the voice of the channel, on channel 4 to all voices):
-    89  arpeggio on (>= 64) / off: the held notes of the voice are cycled through, one step per video frame
-        (like the famous C64 chord arpeggios: gate stays open, the envelope is not retriggered)
     70  waveform (0-31 triangle, 32-63 sawtooth, 64-95 pulse, 96-127 noise)
     85/86/87/88 triangle/sawtooth/pulse/noise on (>= 64) or off, allows combined waveforms
     76  pulse width            77  ring modulation (>= 64)     78  hard sync (>= 64)
     73  attack  75 decay  79 sustain  72 release
     80  route voice through filter (>= 64)
+    89  arpeggio on (>= 64) / off: the held notes of the voice are cycled through, one step per video frame
+        (like the famous C64 chord arpeggios: gate stays open, the envelope is not retriggered)
   Control change (global):
     74  filter cutoff          71  filter resonance
     81  filter mode (value >> 4: bit0 low-pass, bit1 band-pass, bit2 high-pass)
+    7   master volume
     90  arpeggio speed: 1 + value / 16 video frames per step (50/60 steps per second down to 1/8 of that)
     91  arpeggio pattern (value >> 5): up, down, up-down, as played
     92  arpeggio range (value >> 5): 0-3 additional octaves
-    7   master volume
+    93  vibrato depth (value >> 5, 0 = off)      94  vibrato rate (value >> 5)
+    95  portamento (value >> 5: 0 = off, 1 slow ... 3 fast)
+    96  filter/pulse width modulation FX (value >> 4: 0 none, 1-5 filter, 6-7 pulse width, see fxFrame)
+    97  sound mode of channel 4 (value >> 4, see below)
     120 all sound off          123 all notes off
   SysEx (raw register access): F0 7D { reg, value >> 4, value & 15 }... F7
-    each group of three bytes writes one SID register (reg 0..31, value as two nibbles)
+    each group of three bytes writes one SID register (reg 0..31: SID 1, 32..63: SID 2, value as two nibbles)
+
+  Sound modes (channel 4)
+  -----------------------
+  0 POLY    three voices, the same notes are played on both SIDs (stereo)
+  1 MONO    the last note is played by all three voices (a "stack": optionally +1 and -1 octave)
+  2 FIFTHS  like POLY, but a fifth is added above the lowest notes if there are free voices
+  3 ARP     the held notes are cycled through, the current note is played as a stack
+  4 6CHAN   six voices polyphonic, three on each SID
+  Portamento (glide) can be combined with POLY, MONO and FIFTHS.
+
+  Presets
+  -------
+  The firmware contains no presets itself. A preset table can be compiled in by passing a C header via cmake
+  (-DSKPICO_MIDI_PRESET_FILE=/path/to/presets.h) which defines MidiPreset midiPresets[], see struct MidiPreset
+  below (Source/cynth2presets.py generates such a header).
 */
 #include <stdint.h>
 #include <string.h>
 #include "tusb.h"
 
 extern uint32_t C64_CLOCK;
-extern void midiSIDWrite( uint8_t reg, uint8_t value );
+extern void midiSIDWrite( uint8_t reg, uint8_t value );	// reg bit 5: SID 2
 
-#define NUM_VOICES		3
+#define NUM_VOICES		6
+#define SID_VOICES		3		// voices per SID, and voices which have a channel of their own
 #define POLY_CHANNEL	3
 #define NOTE_STACK		8
+#define NO_NOTE			0xff
 
-#define REG_VOICE( v, r )	( (v) * 7 + (r) )
+#define MODE_POLY		0
+#define MODE_MONO		1
+#define MODE_FIFTHS		2
+#define MODE_ARP		3
+#define MODE_6CHAN		4
+
+#define STACK_UP		1		// stack: additional voice one octave higher
+#define STACK_DOWN		2		// stack: additional voice one octave lower
+
 #define R_FREQ_L	0
 #define R_FREQ_H	1
 #define R_PW_L		2
@@ -62,43 +92,86 @@ extern void midiSIDWrite( uint8_t reg, uint8_t value );
 
 typedef struct
 {
+	uint8_t  wave[ 3 ];		// SID control register of each voice (waveform, ring, sync) without gate
+	uint16_t pw;			// pulse width 0-4095
+	uint8_t  ad;
+	uint8_t  sr[ 3 ];
+	uint8_t  filterRoute;	// bit 0-2: voice 1-3 goes through the filter
+	uint8_t  cutoff;		// 0-255
+	uint8_t  resonance;		// 0-15
+	uint8_t  filterMode;	// 1 low-pass, 2 band-pass, 4 high-pass
+	uint8_t  volume;		// 0-15
+	uint8_t  mode;			// MODE_*
+	uint8_t  portSpeed;		// 0: off, 1-3
+	uint8_t  stack;			// STACK_* (MONO and ARP)
+	uint8_t  arpFrames;		// video frames per step (ARP)
+	uint8_t  arpDown;		// ARP: down instead of up
+	uint8_t  fx;			// 0-7, see fxFrame
+	uint8_t  lfoRate;		// 0-3
+	uint8_t  lfoDepth;		// 0-3 (vibrato)
+	int8_t   transpose;		// semitones
+} MidiPreset;
+
+#ifdef SKPICO_MIDI_PRESET_FILE
+#include SKPICO_MIDI_PRESET_FILE
+#define NUM_PRESETS	( sizeof( midiPresets ) / sizeof( midiPresets[ 0 ] ) )
+#else
+static const MidiPreset *const midiPresets = 0;
+#define NUM_PRESETS	0
+#endif
+
+typedef struct
+{
 	uint8_t  channel;	// channel the voice currently plays for
-	uint8_t  note;		// 0xff: none
+	uint8_t  note;		// NO_NOTE: none
 	uint8_t  gate;
 	uint8_t  ctrl;		// waveform, sync, ring
 	uint8_t  ad, sr;
 	uint16_t pw;
 	uint32_t age;
+	uint16_t pitch;		// current frequency register value without modulation (differs from the note while gliding)
+	int32_t  lastFreq;	// last value written, -1: none
 } Voice;
 
 static Voice    voices[ NUM_VOICES ];
-static uint8_t  noteStack[ NUM_VOICES ][ NOTE_STACK ];
-static uint8_t  noteStackSize[ NUM_VOICES ];
-static int16_t  pitchBend[ 7 ];		// per MIDI channel
-static uint8_t  filterRoute, filterRes, filterMode, volume;
+static uint8_t  noteStack[ SID_VOICES ][ NOTE_STACK ];
+static uint8_t  noteStackSize[ SID_VOICES ];
+static int16_t  pitchBend[ 7 ];			// per MIDI channel
+static uint8_t  filterRoute, filterRes, filterMode, volume, cutoffBase;
 static uint32_t ageCounter;
+static uint32_t frame;
+static uint32_t nowUs;
+
+// instrument (channel 4)
+static uint8_t  mode, sixChan, portSpeed, stack, instArpFrames, instArpDown;
+static int8_t   transpose;
+static uint8_t  held[ NOTE_STACK ], heldCount;	// held notes in the order they were pressed
+static uint8_t  polySlot[ NUM_VOICES ];			// note of each voice (POLY, 6CHAN)
+static uint8_t  restart[ NUM_VOICES ];
+static uint32_t instArpPos;
+
+// vibrato, filter/pulse width modulation
+static uint8_t  lfoRate, lfoDepth;
+static int32_t  lfoSemis;						// Q8 semitones
+static uint8_t  fxType, fxValue, fxDir, fxRetrigger;
+static int16_t  pwOverride = -1;				// -1: none, else 8 bit value
+static int16_t  cutoffOffset, cutoffWritten = -1;
 
 static uint16_t noteFreq[ 128 ];
 static uint32_t noteFreqClock;
-
-// arpeggio
-#define ARP_UP			0
-#define ARP_DOWN		1
-#define ARP_UPDOWN		2
-#define ARP_AS_PLAYED	3
-#define ARP_MAX_NOTES	( NOTE_STACK * 4 )
-
-static uint8_t  arpCC[ NUM_VOICES ];		// switched on by CC
-static uint8_t  arpChannel[ NUM_VOICES ];	// last note came in on an arpeggio channel (5-7)
-static uint8_t  arpActive[ NUM_VOICES ];	// arpeggio state which has been applied to the voice
-static uint8_t  arpFrames, arpPattern, arpOctaves;
-static uint32_t arpPos[ NUM_VOICES ];
-static uint32_t arpNextUs[ NUM_VOICES ];
-static uint32_t arpFrameUs;
-static uint32_t nowUs;
+static uint32_t frameUs;
 
 // frequencies of C0..B0 in mHz
 static const uint16_t baseFreq_mHz[ 12 ] = { 16352, 17324, 18354, 19445, 20602, 21827, 23125, 24500, 25957, 27500, 29135, 30868 };
+
+#define VOICE_ALL_MASK	( ( 1 << NUM_VOICES ) - 1 )
+static int activeVoices( void ) { return sixChan ? NUM_VOICES : SID_VOICES; }
+
+static uint16_t targetFreq( uint8_t note )
+{
+	int n = note + transpose;
+	return noteFreq[ n < 0 ? 0 : ( n > 127 ? 127 : n ) ];
+}
 
 static void buildNoteTable( void )
 {
@@ -112,85 +185,163 @@ static void buildNoteTable( void )
 	}
 
 	// duration of a video frame: PAL 63 cycles * 312 lines, NTSC 65 * 263
-	arpFrameUs = (uint32_t)( ( clk < 1000000 ? 19656ULL : 17095ULL ) * 1000000ULL / clk );
+	frameUs = (uint32_t)( ( clk < 1000000 ? 19656ULL : 17095ULL ) * 1000000ULL / clk );
+
+	for ( int v = 0; v < NUM_VOICES; v++ )
+	{
+		voices[ v ].lastFreq = -1;
+		if ( voices[ v ].note != NO_NOTE )
+			voices[ v ].pitch = targetFreq( voices[ v ].note );
+	}
 }
 
-static void writeFreq( int v )
+// ---- register access: SID 2 mirrors SID 1 (stereo) unless the six voice mode is active
+
+static void writeSID( int sid, uint8_t reg, uint8_t value )
 {
-	Voice *p = &voices[ v ];
-	if ( p->note == 0xff )
-		return;
+	midiSIDWrite( reg | ( sid ? 0x20 : 0 ), value );
+}
 
-	int32_t f0 = noteFreq[ p->note ];
-	int32_t bend = pitchBend[ p->channel ];
+static void writeVoiceReg( int v, int r, uint8_t value )
+{
+	int reg = ( v % SID_VOICES ) * 7 + r;
 
-	if ( bend )
-	{
-		int n1 = p->note + ( bend > 0 ? 2 : -2 );
-		if ( n1 < 0 ) n1 = 0;
-		if ( n1 > 127 ) n1 = 127;
-		int32_t f1 = noteFreq[ n1 ];
-		f0 += ( ( f1 - f0 ) * ( bend > 0 ? bend : -bend ) ) / 8192;
-	}
+	writeSID( v / SID_VOICES, reg, value );
+	if ( !sixChan && v < SID_VOICES )
+		writeSID( 1, reg, value );
+}
 
-	midiSIDWrite( REG_VOICE( v, R_FREQ_L ), f0 & 255 );
-	midiSIDWrite( REG_VOICE( v, R_FREQ_H ), ( f0 >> 8 ) & 255 );
+static void writeGlobalReg( uint8_t reg, uint8_t value )
+{
+	writeSID( 0, reg, value );
+	writeSID( 1, reg, value );
 }
 
 static void writeCtrl( int v )
 {
-	midiSIDWrite( REG_VOICE( v, R_CTRL ), voices[ v ].ctrl | ( voices[ v ].gate ? CTRL_GATE : 0 ) );
+	writeVoiceReg( v, R_CTRL, voices[ v ].ctrl | ( voices[ v ].gate ? CTRL_GATE : 0 ) );
+}
+
+static void writePW( int v, uint16_t pw )
+{
+	writeVoiceReg( v, R_PW_L, pw & 255 );
+	writeVoiceReg( v, R_PW_H, pw >> 8 );
 }
 
 static void writeFilterRoute( void )
 {
-	midiSIDWrite( R_RES_FILT, ( filterRes << 4 ) | filterRoute );
-}
+	uint8_t r1 = filterRoute & 7;
+	uint8_t r2 = sixChan ? ( filterRoute >> 3 ) & 7 : r1;
 
-static void writeVoicePatch( int v )
-{
-	midiSIDWrite( REG_VOICE( v, R_PW_L ), voices[ v ].pw & 255 );
-	midiSIDWrite( REG_VOICE( v, R_PW_H ), voices[ v ].pw >> 8 );
-	midiSIDWrite( REG_VOICE( v, R_AD ), voices[ v ].ad );
-	midiSIDWrite( REG_VOICE( v, R_SR ), voices[ v ].sr );
-	writeCtrl( v );
+	writeSID( 0, R_RES_FILT, ( filterRes << 4 ) | r1 );
+	writeSID( 1, R_RES_FILT, ( filterRes << 4 ) | r2 );
 }
 
 static void writeModeVolume( void )
 {
-	midiSIDWrite( R_MODE_VOL, ( filterMode << 4 ) | volume );
+	writeGlobalReg( R_MODE_VOL, ( filterMode << 4 ) | volume );
+}
+
+static void writeCutoff( void )
+{
+	int c = cutoffBase + cutoffOffset;
+	if ( c < 0 ) c = 0;
+	if ( c > 255 ) c = 255;
+
+	if ( c == cutoffWritten )
+		return;
+
+	cutoffWritten = c;
+	writeGlobalReg( R_FC_L, 0 );
+	writeGlobalReg( R_FC_H, c );
+}
+
+static uint16_t voicePW( int v )
+{
+	return pwOverride >= 0 ? ( ( pwOverride << 4 ) | 0xf ) : voices[ v ].pw;
+}
+
+static void writeVoicePatch( int v )
+{
+	writePW( v, voicePW( v ) );
+	writeVoiceReg( v, R_AD, voices[ v ].ad );
+	writeVoiceReg( v, R_SR, voices[ v ].sr );
+	writeCtrl( v );
+}
+
+// frequency including pitch bend and vibrato: 2^(s/12) with a second order approximation (accurate to < 1 cent for 2 semitones)
+static void writeFreq( int v )
+{
+	Voice *p = &voices[ v ];
+
+	if ( p->note == NO_NOTE )
+		return;
+
+	int32_t semis = lfoSemis + pitchBend[ p->channel ] / 16;	// full bend (8192) = 2 semitones = 512
+	int64_t f = p->pitch;
+
+	if ( semis )
+	{
+		int64_t x = ( (int64_t)semis * 3785 ) >> 8;		// semis * ln( 2 ) / 12 in Q16
+		f = ( f * ( 65536 + x + ( ( x * x ) >> 17 ) ) ) >> 16;
+	}
+	if ( f < 1 ) f = 1;
+	if ( f > 0xffff ) f = 0xffff;
+
+	if ( f == p->lastFreq )
+		return;
+
+	p->lastFreq = (int32_t)f;
+	writeVoiceReg( v, R_FREQ_L, f & 255 );
+	writeVoiceReg( v, R_FREQ_H, ( f >> 8 ) & 255 );
 }
 
 static void midiResetSID( void )
 {
+	sixChan = 0;
+	mode = MODE_POLY;
+	portSpeed = 0;
+	stack = STACK_UP | STACK_DOWN;
+	instArpFrames = 4;
+	instArpDown = 0;
+	transpose = 0;
+	heldCount = 0;
+	lfoRate = lfoDepth = 0;
+	lfoSemis = 0;
+	fxType = fxValue = fxDir = fxRetrigger = 0;
+	pwOverride = -1;
+	cutoffOffset = 0;
+	cutoffWritten = -1;
+	memset( polySlot, NO_NOTE, sizeof( polySlot ) );
+	memset( restart, 0, sizeof( restart ) );
+	memset( pitchBend, 0, sizeof( pitchBend ) );
+	memset( noteStackSize, 0, sizeof( noteStackSize ) );
+
 	for ( int v = 0; v < NUM_VOICES; v++ )
 	{
-		voices[ v ].channel = v;
-		voices[ v ].note = 0xff;
+		voices[ v ].channel = v % SID_VOICES;
+		voices[ v ].note = NO_NOTE;
 		voices[ v ].gate = 0;
 		voices[ v ].ctrl = 0x40;	// pulse
 		voices[ v ].ad = 0x09;
 		voices[ v ].sr = 0xf4;
 		voices[ v ].pw = 0x800;
 		voices[ v ].age = 0;
-		noteStackSize[ v ] = 0;
-		writeVoicePatch( v );
+		voices[ v ].pitch = 0;
+		voices[ v ].lastFreq = -1;
+		if ( v < SID_VOICES )
+			writeVoicePatch( v );
 	}
-	memset( pitchBend, 0, sizeof( pitchBend ) );
-	memset( arpCC, 0, sizeof( arpCC ) );
-	memset( arpChannel, 0, sizeof( arpChannel ) );
-	memset( arpActive, 0, sizeof( arpActive ) );
-	arpFrames = 1;
-	arpPattern = ARP_UP;
-	arpOctaves = 0;
 	filterRoute = filterMode = 0;
 	filterRes = 0;
 	volume = 15;
+	cutoffBase = 0x80;
 	writeFilterRoute();
-	midiSIDWrite( R_FC_L, 0 );
-	midiSIDWrite( R_FC_H, 0x80 );
+	writeCutoff();
 	writeModeVolume();
 }
+
+// ---- voices
 
 static void voiceNoteOn( int v, uint8_t channel, uint8_t note )
 {
@@ -206,8 +357,21 @@ static void voiceNoteOn( int v, uint8_t channel, uint8_t note )
 	p->note = note;
 	p->gate = 1;
 	p->age = ++ageCounter;
+	if ( !( portSpeed && p->pitch ) )
+		p->pitch = targetFreq( note );
+	fxRetrigger = 1;
+	p->lastFreq = -1;
 	writeFreq( v );
 	writeCtrl( v );
+}
+
+// legato: new note without retriggering the envelope
+static void voiceChangeNote( int v, uint8_t note )
+{
+	voices[ v ].note = note;
+	if ( !portSpeed )
+		voices[ v ].pitch = targetFreq( note );
+	writeFreq( v );
 }
 
 static void voiceGateOff( int v )
@@ -216,12 +380,36 @@ static void voiceGateOff( int v )
 	writeCtrl( v );
 }
 
+// ---- monophonic channels 1-3 and arpeggio channels 5-7
+
+static int arpCC[ SID_VOICES ];			// switched on by CC
+static int arpChannel[ SID_VOICES ];	// last note came in on an arpeggio channel (5-7)
+static int arpActive[ SID_VOICES ];		// arpeggio state which has been applied to the voice
+static uint8_t  arpFrames, arpPattern, arpOctaves;
+static uint32_t arpPos[ SID_VOICES ];
+static uint32_t arpNextUs[ SID_VOICES ];
+
+#define ARP_UP			0
+#define ARP_DOWN		1
+#define ARP_UPDOWN		2
+#define ARP_AS_PLAYED	3
+#define ARP_MAX_NOTES	( NOTE_STACK * 4 )
+
 // voice of a monophonic (channel 1-3) or arpeggio (channel 5-7) channel, -1 for other channels
 static int channelVoice( uint8_t ch )
 {
-	if ( ch < NUM_VOICES ) return ch;
-	if ( ch > POLY_CHANNEL && ch <= POLY_CHANNEL + NUM_VOICES ) return ch - POLY_CHANNEL - 1;
+	if ( ch < SID_VOICES ) return ch;
+	if ( ch > POLY_CHANNEL && ch <= POLY_CHANNEL + SID_VOICES ) return ch - POLY_CHANNEL - 1;
 	return -1;
+}
+
+static uint8_t channelMask( uint8_t ch )
+{
+	if ( ch == POLY_CHANNEL )
+		return sixChan ? VOICE_ALL_MASK : ( 1 << SID_VOICES ) - 1;
+
+	int cv = channelVoice( ch );
+	return cv >= 0 ? 1 << cv : 0;
 }
 
 static int arpEnabled( int v )
@@ -270,11 +458,7 @@ static void monoNoteOff( int v, uint8_t note )
 		voiceGateOff( v );
 	else
 	if ( !arpEnabled( v ) && voices[ v ].note == note )
-	{
-		// fall back to the previously held note (legato, no retrigger)
-		voices[ v ].note = noteStack[ v ][ noteStackSize[ v ] - 1 ];
-		writeFreq( v );
-	}
+		voiceChangeNote( v, noteStack[ v ][ noteStackSize[ v ] - 1 ] );	// legato fallback to the previously held note
 }
 
 // one arpeggio step: the held notes (sorted unless played as entered) over the selected range of octaves
@@ -282,20 +466,20 @@ static void arpStep( int v )
 {
 	uint8_t list[ ARP_MAX_NOTES ];
 	uint32_t count = 0;
-	uint8_t held[ NOTE_STACK ];
+	uint8_t sorted[ NOTE_STACK ];
 
-	memcpy( held, noteStack[ v ], noteStackSize[ v ] );
+	memcpy( sorted, noteStack[ v ], noteStackSize[ v ] );
 	if ( arpPattern != ARP_AS_PLAYED )
 		for ( int i = 1; i < noteStackSize[ v ]; i++ )
-			for ( int j = i; j > 0 && held[ j - 1 ] > held[ j ]; j-- )
+			for ( int j = i; j > 0 && sorted[ j - 1 ] > sorted[ j ]; j-- )
 			{
-				uint8_t t = held[ j ]; held[ j ] = held[ j - 1 ]; held[ j - 1 ] = t;
+				uint8_t t = sorted[ j ]; sorted[ j ] = sorted[ j - 1 ]; sorted[ j - 1 ] = t;
 			}
 
 	for ( int o = 0; o <= arpOctaves; o++ )
 		for ( int i = 0; i < noteStackSize[ v ]; i++ )
-			if ( held[ i ] + 12 * o <= 127 )
-				list[ count ++ ] = held[ i ] + 12 * o;
+			if ( sorted[ i ] + 12 * o <= 127 )
+				list[ count ++ ] = sorted[ i ] + 12 * o;
 
 	uint32_t idx;
 	switch ( arpPattern )
@@ -315,13 +499,12 @@ static void arpStep( int v )
 	}
 	arpPos[ v ] ++;
 
-	voices[ v ].note = list[ idx ];
-	writeFreq( v );
+	voiceChangeNote( v, list[ idx ] );
 }
 
 static void arpTask( void )
 {
-	for ( int v = 0; v < NUM_VOICES; v++ )
+	for ( int v = 0; v < SID_VOICES; v++ )
 	{
 		int enabled = arpEnabled( v );
 
@@ -334,10 +517,7 @@ static void arpTask( void )
 				arpNextUs[ v ] = nowUs;
 			} else
 			if ( voices[ v ].gate && noteStackSize[ v ] )
-			{
-				voices[ v ].note = noteStack[ v ][ noteStackSize[ v ] - 1 ];
-				writeFreq( v );
-			}
+				voiceChangeNote( v, noteStack[ v ][ noteStackSize[ v ] - 1 ] );
 		}
 
 		if ( !enabled || !voices[ v ].gate || voices[ v ].channel == POLY_CHANNEL || !noteStackSize[ v ] )
@@ -345,46 +525,339 @@ static void arpTask( void )
 
 		if ( (int32_t)( nowUs - arpNextUs[ v ] ) >= 0 )
 		{
-			arpNextUs[ v ] = nowUs + arpFrames * arpFrameUs;
+			arpNextUs[ v ] = nowUs + arpFrames * frameUs;
 			arpStep( v );
 		}
 	}
 }
 
-static void polyNoteOn( uint8_t note )
-{
-	int pick = -1;
+// ---- instrument (channel 4)
 
-	// prefer a free voice, otherwise steal the oldest one
-	for ( int v = 0; v < NUM_VOICES; v++ )
-		if ( !voices[ v ].gate && ( pick < 0 || voices[ v ].age < voices[ pick ].age ) )
-			pick = v;
-	if ( pick < 0 )
-	{
-		pick = 0;
-		for ( int v = 1; v < NUM_VOICES; v++ )
-			if ( voices[ v ].age < voices[ pick ].age )
-				pick = v;
-	}
-	voiceNoteOn( pick, POLY_CHANNEL, note );
+static void sortedHeld( uint8_t *out )
+{
+	memcpy( out, held, heldCount );
+	for ( int i = 1; i < heldCount; i++ )
+		for ( int j = i; j > 0 && out[ j - 1 ] > out[ j ]; j-- )
+		{
+			uint8_t t = out[ j ]; out[ j ] = out[ j - 1 ]; out[ j - 1 ] = t;
+		}
 }
 
-static void polyNoteOff( uint8_t note )
+// all voices play the same note, optionally also one octave above/below
+static void stackNotes( uint8_t *t, uint8_t n )
 {
+	if ( n == NO_NOTE )
+		return;
+
+	t[ 0 ] = n;
+	t[ 1 ] = ( ( stack & STACK_UP ) && n + 12 <= 127 ) ? n + 12 : n;
+	t[ 2 ] = ( ( stack & STACK_DOWN ) && n >= 12 ) ? n - 12 : n;
+}
+
+// note of every voice for the current sound mode
+static void instTargets( uint8_t *t )
+{
+	uint8_t sorted[ NOTE_STACK ];
+
+	memset( t, NO_NOTE, NUM_VOICES );
+
+	switch ( mode )
+	{
+	case MODE_POLY:
+		memcpy( t, polySlot, SID_VOICES );
+		break;
+	case MODE_6CHAN:
+		memcpy( t, polySlot, NUM_VOICES );
+		break;
+	case MODE_MONO:
+		stackNotes( t, heldCount ? held[ heldCount - 1 ] : NO_NOTE );
+		break;
+	case MODE_ARP:
+		if ( heldCount )
+		{
+			sortedHeld( sorted );
+			uint32_t i = instArpPos % heldCount;
+			stackNotes( t, sorted[ instArpDown ? heldCount - 1 - i : i ] );
+		}
+		break;
+	case MODE_FIFTHS:
+		sortedHeld( sorted );
+		for ( int i = 0; i < SID_VOICES && i < heldCount; i++ )
+			t[ i ] = sorted[ i ];
+		if ( t[ 0 ] != NO_NOTE )
+		{
+			if ( t[ 1 ] == NO_NOTE )
+				t[ 1 ] = t[ 0 ] + 7;
+			else
+			if ( t[ 2 ] == NO_NOTE )
+				t[ 2 ] = t[ 1 ] + 7;
+		}
+		break;
+	}
+}
+
+static void instApply( void )
+{
+	uint8_t t[ NUM_VOICES ];
+
+	instTargets( t );
+
+	for ( int v = 0; v < activeVoices(); v++ )
+	{
+		Voice *p = &voices[ v ];
+
+		if ( p->channel != POLY_CHANNEL && ( t[ v ] == NO_NOTE || p->gate ) )
+			continue;	// the voice is used by a channel of its own
+
+		if ( t[ v ] == NO_NOTE )
+		{
+			if ( p->gate )
+				voiceGateOff( v );
+		} else
+		if ( !p->gate || restart[ v ] || p->channel != POLY_CHANNEL )
+			voiceNoteOn( v, POLY_CHANNEL, t[ v ] );
+		else
+		if ( p->note != t[ v ] )
+			voiceChangeNote( v, t[ v ] );
+
+		restart[ v ] = 0;
+	}
+}
+
+static void heldRemove( uint8_t note )
+{
+	for ( int i = 0; i < heldCount; i++ )
+		if ( held[ i ] == note )
+		{
+			memmove( &held[ i ], &held[ i + 1 ], heldCount - i - 1 );
+			heldCount --;
+			break;
+		}
+}
+
+static void instNoteOn( uint8_t note )
+{
+	heldRemove( note );
+	if ( heldCount == NOTE_STACK )
+	{
+		memmove( &held[ 0 ], &held[ 1 ], NOTE_STACK - 1 );
+		heldCount --;
+	}
+	held[ heldCount ++ ] = note;
+
+	if ( mode == MODE_POLY || mode == MODE_6CHAN )
+	{
+		int pick = -1, n = activeVoices();
+
+		for ( int v = 0; v < n && pick < 0; v++ )
+			if ( polySlot[ v ] == note )
+				pick = v;
+		// prefer a free voice, otherwise steal the oldest one
+		for ( int v = 0; v < n && pick < 0; v++ )
+			if ( polySlot[ v ] == NO_NOTE && !voices[ v ].gate )
+				pick = v;
+		for ( int v = 0; v < n && pick < 0; v++ )
+			if ( polySlot[ v ] == NO_NOTE )
+				pick = v;
+		if ( pick < 0 )
+		{
+			pick = 0;
+			for ( int v = 1; v < n; v++ )
+				if ( voices[ v ].age < voices[ pick ].age )
+					pick = v;
+		}
+		polySlot[ pick ] = note;
+		restart[ pick ] = 1;
+	}
+	instApply();
+}
+
+static void instNoteOff( uint8_t note )
+{
+	heldRemove( note );
 	for ( int v = 0; v < NUM_VOICES; v++ )
-		if ( voices[ v ].channel == POLY_CHANNEL && voices[ v ].note == note && voices[ v ].gate )
-			voiceGateOff( v );
+		if ( polySlot[ v ] == note )
+			polySlot[ v ] = NO_NOTE;
+	if ( !heldCount )
+		instArpPos = 0;
+	instApply();
 }
 
 static void allNotesOff( void )
 {
+	heldCount = 0;
+	instArpPos = 0;
+	memset( polySlot, NO_NOTE, sizeof( polySlot ) );
+	memset( restart, 0, sizeof( restart ) );
+	memset( noteStackSize, 0, sizeof( noteStackSize ) );
+
 	for ( int v = 0; v < NUM_VOICES; v++ )
-	{
-		noteStackSize[ v ] = 0;
 		if ( voices[ v ].gate )
 			voiceGateOff( v );
+}
+
+static void setMode( uint8_t m )
+{
+	if ( m > MODE_6CHAN )
+		m = MODE_POLY;
+	if ( m == mode )
+		return;
+
+	allNotesOff();
+
+	uint8_t wasSix = sixChan;
+	mode = m;
+	sixChan = m == MODE_6CHAN;
+
+	if ( sixChan == wasSix )
+		return;
+
+	// SID 2 either gets its own voices or becomes the mirror of SID 1 again
+	for ( int v = 0; v < ( sixChan ? NUM_VOICES : SID_VOICES ); v++ )
+	{
+		voices[ v ].note = NO_NOTE;
+		voices[ v ].lastFreq = -1;
+		if ( sixChan && v >= SID_VOICES )
+		{
+			voices[ v ].ctrl = voices[ v - SID_VOICES ].ctrl;
+			voices[ v ].ad = voices[ v - SID_VOICES ].ad;
+			voices[ v ].sr = voices[ v - SID_VOICES ].sr;
+			voices[ v ].pw = voices[ v - SID_VOICES ].pw;
+			voices[ v ].channel = POLY_CHANNEL;
+			voices[ v ].pitch = 0;
+			filterRoute = ( filterRoute & 7 ) | ( ( filterRoute & 7 ) << 3 );
+		}
+		writeVoicePatch( v );
+	}
+	writeFilterRoute();
+}
+
+// ---- vibrato, glide, filter/pulse width modulation: once per video frame
+
+static void setFx( uint8_t type )
+{
+	fxType = type > 7 ? 0 : type;
+	fxValue = ( fxType == 1 || fxType == 6 ) ? 150 : 0;
+	fxDir = 0;
+}
+
+// triangle between 150 and 245, one step per 8 video frames
+static void fxTriangle( void )
+{
+	if ( frame & 7 )
+		return;
+
+	if ( fxDir ) fxValue --; else fxValue ++;
+	if ( fxValue >= 245 ) fxDir = 1;
+	if ( fxValue <= 150 ) fxDir = 0;
+}
+
+static int anyGate( void )
+{
+	for ( int v = 0; v < NUM_VOICES; v++ )
+		if ( voices[ v ].gate )
+			return 1;
+	return 0;
+}
+
+/*
+	FX types (modulation of the filter cutoff, or of the pulse width of all voices):
+	1 filter triangle sweep   2 filter opens slowly after a note      3 fast filter sweep from high to low after a note
+	4 fast filter chopper     5 medium filter chopper                 6 pulse width triangle sweep
+	7 pulse width decays after a note
+*/
+static void fxFrame( void )
+{
+	uint8_t trigger = fxRetrigger;
+	int16_t pw = -1;
+
+	fxRetrigger = 0;
+	cutoffOffset = 0;
+
+	switch ( fxType )
+	{
+	case 1:
+		fxTriangle();
+		cutoffOffset = fxValue - 127;
+		break;
+	case 2:
+		if ( !anyGate() )
+			fxValue = 0;
+		else
+		if ( !( frame & 1 ) && fxValue < 255 )
+			fxValue ++;
+		cutoffOffset = fxValue - 127;
+		break;
+	case 3:
+		if ( trigger ) fxValue = 180; else
+		if ( fxValue >= 8 ) fxValue -= 5;
+		cutoffOffset = fxValue - 127;
+		break;
+	case 4:
+		cutoffOffset = ( frame & 8 ) ? 230 - 127 : -127;
+		break;
+	case 5:
+		cutoffOffset = ( frame & 2 ) ? 150 - 127 : 50 - 127;
+		break;
+	case 6:
+		fxTriangle();
+		pw = fxValue;
+		break;
+	case 7:
+		if ( trigger ) fxValue = 180; else
+		if ( fxValue >= 32 ) fxValue -= 5;
+		pw = fxValue;
+		break;
+	}
+
+	writeCutoff();
+
+	if ( pw != pwOverride )
+	{
+		pwOverride = pw;
+		for ( int v = 0; v < activeVoices(); v++ )
+			writePW( v, voicePW( v ) );
 	}
 }
+
+static const int8_t  lfoTri[ 16 ] = { 0, 1, 2, 3, 4, 3, 2, 1, 0, -1, -2, -3, -4, -3, -2, -1 };
+static const uint8_t lfoPeriod[ 4 ] = { 64, 16, 4, 2 };			// video frames per step
+static const uint8_t lfoPeakQ8[ 4 ] = { 0, 20, 51, 128 };		// peak deviation in semitones * 256
+static const uint8_t portRate[ 4 ] = { 0, 8, 16, 32 };			// glide: 1/1024 of the frequency per video frame
+
+static void frameTask( void )
+{
+	frame ++;
+
+	lfoSemis = lfoDepth ? lfoTri[ ( frame / lfoPeriod[ lfoRate ] ) & 15 ] * lfoPeakQ8[ lfoDepth ] / 4 : 0;
+
+	fxFrame();
+
+	if ( mode == MODE_ARP && heldCount && instArpFrames && !( frame % instArpFrames ) )
+	{
+		instArpPos ++;
+		instApply();
+	}
+
+	for ( int v = 0; v < activeVoices(); v++ )
+	{
+		Voice *p = &voices[ v ];
+
+		if ( portSpeed && p->gate && p->note != NO_NOTE )
+		{
+			int32_t target = targetFreq( p->note ), pitch = p->pitch;
+			int32_t step = ( pitch * portRate[ portSpeed ] ) >> 10;
+
+			if ( step < 1 ) step = 1;
+			if ( pitch < target ) pitch = pitch + step > target ? target : pitch + step; else
+			if ( pitch > target ) pitch = pitch - step < target ? target : pitch - step;
+			p->pitch = pitch;
+		}
+		writeFreq( v );
+	}
+}
+
+// ---- control change, program change
 
 static void setWaveBit( Voice *p, uint8_t bit, uint8_t on )
 {
@@ -394,7 +867,7 @@ static void setWaveBit( Voice *p, uint8_t bit, uint8_t on )
 static void controlChange( uint8_t ch, uint8_t cc, uint8_t val )
 {
 	int cv = channelVoice( ch );
-	uint8_t mask = ( ch == POLY_CHANNEL ) ? 7 : ( cv >= 0 ? ( 1 << cv ) : 0 );
+	uint8_t mask = channelMask( ch );
 	uint8_t on = val >= 64;
 
 	switch ( cc )
@@ -408,27 +881,42 @@ static void controlChange( uint8_t ch, uint8_t cc, uint8_t val )
 		writeFilterRoute();
 		return;
 	case 74:
-		// the 7-bit value becomes the upper bits of the 11-bit cutoff
-		midiSIDWrite( R_FC_L, 0 );
-		midiSIDWrite( R_FC_H, val << 1 );
+		cutoffBase = val << 1;	// the 7-bit value becomes the upper bits of the cutoff
+		writeCutoff();
 		return;
 	case 81:
 		filterMode = ( val >> 4 ) & 7;
 		writeModeVolume();
 		return;
 	case 89:
-		// the polyphonic channel has no held-note list to arpeggiate
+		// the instrument has no per-voice list of held notes to arpeggiate (see sound mode ARP)
 		if ( cv >= 0 )
 			arpCC[ cv ] = on;
 		return;
 	case 90:
-		arpFrames = 1 + ( val >> 4 );
+		arpFrames = instArpFrames = 1 + ( val >> 4 );
 		return;
 	case 91:
 		arpPattern = val >> 5;
+		instArpDown = arpPattern == ARP_DOWN;
 		return;
 	case 92:
 		arpOctaves = val >> 5;
+		return;
+	case 93:
+		lfoDepth = val >> 5;
+		return;
+	case 94:
+		lfoRate = val >> 5;
+		return;
+	case 95:
+		portSpeed = val >> 5;
+		return;
+	case 96:
+		setFx( val >> 4 );
+		return;
+	case 97:
+		setMode( val >> 4 );
 		return;
 	case 120:
 	case 123:
@@ -463,30 +951,81 @@ static void controlChange( uint8_t ch, uint8_t cc, uint8_t val )
 			break;
 		case 76:
 			p->pw = (uint16_t)val << 5;
-			midiSIDWrite( REG_VOICE( v, R_PW_L ), p->pw & 255 );
-			midiSIDWrite( REG_VOICE( v, R_PW_H ), p->pw >> 8 );
+			writePW( v, voicePW( v ) );
 			break;
 		case 73:
 			p->ad = ( p->ad & 0x0f ) | ( ( val >> 3 ) << 4 );
-			midiSIDWrite( REG_VOICE( v, R_AD ), p->ad );
+			writeVoiceReg( v, R_AD, p->ad );
 			break;
 		case 75:
 			p->ad = ( p->ad & 0xf0 ) | ( val >> 3 );
-			midiSIDWrite( REG_VOICE( v, R_AD ), p->ad );
+			writeVoiceReg( v, R_AD, p->ad );
 			break;
 		case 79:
 			p->sr = ( p->sr & 0x0f ) | ( ( val >> 3 ) << 4 );
-			midiSIDWrite( REG_VOICE( v, R_SR ), p->sr );
+			writeVoiceReg( v, R_SR, p->sr );
 			break;
 		case 72:
 			p->sr = ( p->sr & 0xf0 ) | ( val >> 3 );
-			midiSIDWrite( REG_VOICE( v, R_SR ), p->sr );
+			writeVoiceReg( v, R_SR, p->sr );
 			break;
 		case 80:
 			if ( on ) filterRoute |= 1 << v; else filterRoute &= ~( 1 << v );
+			if ( !sixChan )
+				filterRoute = ( filterRoute & 7 ) | ( ( filterRoute & 7 ) << 3 );
 			writeFilterRoute();
 			break;
 		}
+	}
+}
+
+static void programChange( uint8_t ch, uint8_t program )
+{
+	if ( !channelMask( ch ) || program >= NUM_PRESETS )
+		return;
+
+	const MidiPreset *pr = &midiPresets[ program ];
+
+	if ( ch == POLY_CHANNEL )
+	{
+		// instrument-wide settings
+		setMode( pr->mode );
+		portSpeed = pr->portSpeed > 3 ? 3 : pr->portSpeed;
+		stack = pr->stack;
+		instArpFrames = pr->arpFrames ? pr->arpFrames : 4;
+		instArpDown = pr->arpDown;
+		transpose = pr->transpose;
+		lfoRate = pr->lfoRate & 3;
+		lfoDepth = pr->lfoDepth & 3;
+		setFx( pr->fx );
+		filterRes = pr->resonance & 15;
+		filterMode = pr->filterMode & 7;
+		cutoffBase = pr->cutoff;
+		volume = pr->volume & 15;
+	}
+
+	uint8_t mask = channelMask( ch );
+
+	for ( int v = 0; v < NUM_VOICES; v++ )
+	{
+		if ( !( mask & ( 1 << v ) ) )
+			continue;
+
+		voices[ v ].ctrl = pr->wave[ v % SID_VOICES ] & ~CTRL_GATE;
+		voices[ v ].pw = pr->pw & 0xfff;
+		voices[ v ].ad = pr->ad;
+		voices[ v ].sr = pr->sr[ v % SID_VOICES ];
+		if ( ( pr->filterRoute >> ( v % SID_VOICES ) ) & 1 ) filterRoute |= 1 << v; else filterRoute &= ~( 1 << v );
+		writeVoicePatch( v );
+	}
+	if ( !sixChan )
+		filterRoute = ( filterRoute & 7 ) | ( ( filterRoute & 7 ) << 3 );
+
+	writeFilterRoute();
+	if ( ch == POLY_CHANNEL )
+	{
+		writeCutoff();
+		writeModeVolume();
 	}
 }
 
@@ -499,16 +1038,19 @@ static void handleMessage( uint8_t status, uint8_t d1, uint8_t d2 )
 	case 0x90:
 		if ( d2 == 0 )
 			goto noteOff;
-		if ( ch == POLY_CHANNEL ) polyNoteOn( d1 ); else
+		if ( ch == POLY_CHANNEL ) instNoteOn( d1 ); else
 		if ( channelVoice( ch ) >= 0 ) monoNoteOn( channelVoice( ch ), ch, d1 );
 		break;
 	case 0x80:
 	noteOff:
-		if ( ch == POLY_CHANNEL ) polyNoteOff( d1 ); else
+		if ( ch == POLY_CHANNEL ) instNoteOff( d1 ); else
 		if ( channelVoice( ch ) >= 0 ) monoNoteOff( channelVoice( ch ), d1 );
 		break;
 	case 0xb0:
 		controlChange( ch, d1, d2 );
+		break;
+	case 0xc0:
+		programChange( ch, d1 );
 		break;
 	case 0xe0:
 		if ( ch == POLY_CHANNEL || channelVoice( ch ) >= 0 )
@@ -531,7 +1073,7 @@ static void handleSysEx( const uint8_t *d, uint32_t len )
 		return;
 
 	for ( uint32_t i = 1; i + 3 <= len; i += 3 )
-		if ( d[ i ] < 32 )
+		if ( d[ i ] < 64 )
 			midiSIDWrite( d[ i ], ( ( d[ i + 1 ] & 15 ) << 4 ) | ( d[ i + 2 ] & 15 ) );
 }
 
@@ -589,7 +1131,8 @@ static void parseByte( uint8_t b )
 	}
 }
 
-static uint8_t midiReady = 0;
+static uint8_t  midiReady = 0;
+static uint32_t nextFrameUs;
 
 void midiInit( void )
 {
@@ -601,7 +1144,14 @@ void midiInit( void )
 // in initReSID()), so the initial register writes would get lost, and MIDI input is ignored until then.
 void midiStart( void )
 {
+	arpFrames = 1;
+	arpPattern = ARP_UP;
+	arpOctaves = 0;
+	memset( arpCC, 0, sizeof( arpCC ) );
+	memset( arpChannel, 0, sizeof( arpChannel ) );
+	memset( arpActive, 0, sizeof( arpActive ) );
 	midiResetSID();
+	nextFrameUs = nowUs + frameUs;
 	midiReady = 1;
 }
 
@@ -622,6 +1172,17 @@ void midiTask( uint32_t timeUs )
 			parseByte( buf[ i ] );
 	}
 
-	if ( midiReady )
-		arpTask();
+	if ( !midiReady )
+		return;
+
+	arpTask();
+
+	if ( (int32_t)( nowUs - nextFrameUs ) > (int32_t)( 4 * frameUs ) )
+		nextFrameUs = nowUs;	// fell behind (e.g. USB handling): do not replay the missed frames
+
+	while ( (int32_t)( nowUs - nextFrameUs ) >= 0 )
+	{
+		nextFrameUs += frameUs;
+		frameTask();
+	}
 }
