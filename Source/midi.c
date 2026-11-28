@@ -35,6 +35,10 @@
     120 all sound off          123 all notes off
   SysEx (raw register access): F0 7D { reg, value >> 4, value & 15 }... F7
     each group of three bytes writes one SID register (reg 0..31: SID 1, 32..63: SID 2, value as two nibbles)
+  ASID (SysEx F0 2D cmd ... F7, as sent by SID players, e.g. SIDPlay/ASID, SID Factory II, DeepSID):
+    4C start, 4D stop, 4E register update SID 1, 50 register update SID 2 (other commands are ignored)
+    update: 4 mask bytes, 4 MSB bytes, then one 7-bit data byte for each bit set in the mask
+    While ASID data is received (until stop, or 1 second without data) the MIDI notes/CCs are ignored.
 
   Sound modes (channel 4)
   -----------------------
@@ -141,6 +145,7 @@ static uint8_t  filterRoute, filterRes, filterMode, volume, cutoffBase;
 static uint32_t ageCounter;
 static uint32_t frame;
 static uint32_t nowUs;
+static uint8_t  asidActive = 0;		// a SID player streams register updates (ASID), MIDI notes are ignored meanwhile
 
 // instrument (channel 4)
 static uint8_t  mode, sixChan, portSpeed, stack, instArpFrames, instArpDown;
@@ -1033,6 +1038,9 @@ static void handleMessage( uint8_t status, uint8_t d1, uint8_t d2 )
 {
 	uint8_t ch = status & 15;
 
+	if ( asidActive )	// a SID player owns the registers
+		return;
+
 	switch ( status & 0xf0 )
 	{
 	case 0x90:
@@ -1067,8 +1075,106 @@ static void handleMessage( uint8_t status, uint8_t d1, uint8_t d2 )
 #define SYSEX_MAX	96
 #define SYSEX_ID	0x7d	// non-commercial / educational use
 
+// ---- ASID (SysEx F0 2D ... F7), the register streaming protocol used by SID players (SIDPlay/ASID, SID Factory II, DeepSID...)
+
+#define ASID_ID			0x2d
+#define ASID_START		0x4c
+#define ASID_STOP		0x4d
+#define ASID_SID1		0x4e
+#define ASID_SID2		0x50
+#define ASID_NUM_REGS	28
+#define ASID_TIMEOUT_US	1000000
+
+// ASID register number (bit position in the mask bytes) -> SID register, the last three are secondary writes of the control registers
+static const uint8_t asidRegs[ ASID_NUM_REGS ] =
+{
+	0x00, 0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x0e, 0x0f,
+	0x10, 0x11, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x04, 0x0b, 0x12, 0x04, 0x0b, 0x12
+};
+
+static uint32_t asidLastUs;
+
+static void asidEnter( void )
+{
+	if ( asidActive )
+		return;
+
+	// silence the MIDI voices, the player takes over the SID registers
+	midiResetSID();
+	asidActive = 1;
+}
+
+static void asidLeave( void )
+{
+	if ( !asidActive )
+		return;
+
+	asidActive = 0;
+	midiResetSID();
+}
+
+// d: payload after F0, d[0] = 0x2d, d[1] = command
+// register update: 4 mask bytes, 4 MSB bytes (bit n belongs to ASID register n), then one data byte per set mask bit
+static void handleASID( const uint8_t *d, uint32_t len )
+{
+	if ( len < 2 )
+		return;
+
+	uint8_t sid = 0;
+
+	switch ( d[ 1 ] )
+	{
+	case ASID_START:
+		asidEnter();
+		asidLastUs = nowUs;
+		return;
+	case ASID_STOP:
+		asidLeave();
+		return;
+	case ASID_SID1:
+		break;
+	case ASID_SID2:
+		sid = 0x20;
+		break;
+	default:	// display text, environment, SID type, write order, SID 3/4, FM: not supported
+		return;
+	}
+
+	if ( len < 10 )
+		return;
+
+	const uint8_t *mask = &d[ 2 ], *msb = &d[ 6 ], *data = &d[ 10 ];
+	uint32_t       count = 0;
+
+	for ( int i = 0; i < 4; i++ )
+		for ( int b = 0; b < 7; b++ )
+			count += ( mask[ i ] >> b ) & 1;
+
+	if ( len < 10 + count )
+		return;
+
+	asidEnter();
+	asidLastUs = nowUs;
+
+	for ( int i = 0; i < ASID_NUM_REGS; i++ )
+	{
+		int m = i / 7, b = i % 7;
+		if ( !( mask[ m ] & ( 1 << b ) ) )
+			continue;
+
+		uint8_t value = ( *data++ & 0x7f ) | ( ( msb[ m ] >> b ) & 1 ? 0x80 : 0 );
+		midiSIDWrite( asidRegs[ i ] | sid, value );
+	}
+}
+
 static void handleSysEx( const uint8_t *d, uint32_t len )
 {
+	if ( len >= 1 && d[ 0 ] == ASID_ID )
+	{
+		handleASID( d, len );
+		return;
+	}
+
 	if ( len < 1 || d[ 0 ] != SYSEX_ID )
 		return;
 
@@ -1174,6 +1280,17 @@ void midiTask( uint32_t timeUs )
 
 	if ( !midiReady )
 		return;
+
+	if ( asidActive )
+	{
+		// player gone without a stop message
+		if ( (int32_t)( nowUs - asidLastUs ) > ASID_TIMEOUT_US )
+		{
+			asidLeave();
+			nextFrameUs = nowUs + frameUs;
+		}
+		return;
+	}
 
 	arpTask();
 
